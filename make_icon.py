@@ -1,4 +1,4 @@
-"""Draws the app icon (a fan of image cards) and writes icon.png and a multi-size icon.ico.
+"""Draws the app icon (a fan of image cards) and writes icon.png, a multi-size icon.ico and icon.icns (macOS).
 Run:  python make_icon.py     (needs Pillow)"""
 from PIL import Image, ImageChops, ImageDraw, ImageFilter
 
@@ -69,4 +69,5 @@ if __name__ == "__main__":
     img.resize((512, 512), Image.LANCZOS).save("icon.png")
     sizes = [(256, 256), (128, 128), (64, 64), (48, 48), (32, 32), (24, 24), (16, 16)]
     img.save("icon.ico", format="ICO", sizes=sizes)
-    print("wrote icon.png and icon.ico", sizes)
+    img.save("icon.icns", format="ICNS")  # for the macOS app
+    print("wrote icon.png, icon.ico and icon.icns", sizes)

@@ -17,8 +17,86 @@ except Exception:
     DND_FILES = TkinterDnD = None
 
 EXTS = {".jpg", ".jpeg", ".png", ".webp", ".gif"}
-BASE = Path(sys.executable if getattr(sys, "frozen", False) else __file__).resolve().parent
+IS_WIN, IS_MAC = os.name == "nt", sys.platform == "darwin"
+
+
+def data_dir():
+    """Where the library, thumbnails and restore points live. On Windows, and when running from source,
+    that is next to the program (as always). A packaged Mac or Linux app sits somewhere that is read-only
+    or replaced on update, so it keeps its data in the user's data folder instead. A file called
+    portable.txt next to the program keeps everything beside it on any system. `--smoke` runs use a
+    throwaway folder so they can never touch a real library."""
+    if "--smoke" in sys.argv:
+        import tempfile
+        return Path(tempfile.mkdtemp(prefix="dewey-smoke-"))
+    frozen = getattr(sys, "frozen", False)
+    here = Path(sys.executable if frozen else __file__).resolve().parent
+    if IS_WIN or not frozen or (here / "portable.txt").exists():
+        return here
+    if IS_MAC:
+        d = Path.home() / "Library" / "Application Support" / "Dewey"
+    else:
+        d = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local" / "share") / "dewey"
+    d.mkdir(parents=True, exist_ok=True)
+    return d
+
+
+BASE = data_dir()
 DB_PATH = BASE / "library.db"
+
+
+def wheel_units(e):
+    """Mouse wheel notches for an event (positive = up / away), the same on every system. Windows sends
+    multiples of 120, macOS sends small whole numbers, and older Linux Tk sends Button-4 / Button-5."""
+    num = getattr(e, "num", 0)
+    if num == 4:
+        return 1.0
+    if num == 5:
+        return -1.0
+    d = getattr(e, "delta", 0)
+    if not d:
+        return 0.0
+    if IS_WIN or abs(d) >= 120 or not IS_MAC:
+        return d / 120.0
+    return float(d)
+
+
+def _run(cmd):
+    try:
+        return subprocess.run(cmd, capture_output=True).returncode == 0
+    except OSError:  # command not installed
+        return False
+
+
+def open_path(path):
+    """Open a file or folder with the system's default program."""
+    path = str(path)
+    if IS_WIN:
+        os.startfile(path)
+    elif IS_MAC:
+        _run(["open", path])
+    else:
+        _run(["xdg-open", path])
+
+
+def reveal_path(path):
+    """Show a file in the system file manager (selected where the system can do that)."""
+    path = str(path)
+    if IS_WIN:
+        subprocess.run(["explorer", "/select,", os.path.normpath(path)])
+    elif IS_MAC:
+        _run(["open", "-R", path])
+    else:
+        _run(["xdg-open", str(Path(path).parent)])
+
+
+def flat_button(parent, text, command, bg="#2b2b2b", fg="#dddddd", hover="#4a4a4a", **kw):
+    """A button that looks the same everywhere (real tk buttons ignore their colours on macOS)."""
+    b = tk.Label(parent, text=text, bg=bg, fg=fg, padx=10, pady=4, cursor="hand2", **kw)
+    b.bind("<Enter>", lambda e: b.config(bg=hover))
+    b.bind("<Leave>", lambda e: b.config(bg=bg))
+    b.bind("<Button-1>", lambda e: command())
+    return b
 
 
 def resource_path(name):
@@ -684,8 +762,9 @@ SORTS = {
 
 
 def to_recycle_bin(path):
-    """Send a file to the Windows Recycle Bin (recoverable). Raises OSError on failure."""
-    if os.name == "nt":
+    """Send a file to the system trash or Recycle Bin (recoverable). Raises OSError on failure."""
+    path = Path(path)
+    if IS_WIN:
         import ctypes
         from ctypes import wintypes
 
@@ -697,16 +776,28 @@ def to_recycle_bin(path):
 
         op = SHFILEOPSTRUCTW()
         op.wFunc = 3  # FO_DELETE
-        op.pFrom = str(Path(path).resolve()) + "\0"  # list must end with a double null
+        op.pFrom = str(path.resolve()) + "\0"  # list must end with a double null
         op.fFlags = 0x40 | 0x10 | 0x4 | 0x400  # undo, no confirm, silent, no error UI
         if ctypes.windll.shell32.SHFileOperationW(ctypes.byref(op)) != 0 or op.fAnyOperationsAborted:
             raise OSError("Could not move the file to the Recycle Bin")
-    else:
+        return
+    try:
+        from send2trash import send2trash
+    except ImportError:
+        send2trash = None
+    if send2trash:
         try:
-            from send2trash import send2trash
-        except ImportError:
-            raise OSError("Install send2trash to use the Recycle Bin on this system")
-        send2trash(str(path))
+            send2trash(str(path))
+            return
+        except Exception as e:
+            raise OSError(str(e))
+    if IS_MAC:
+        esc = str(path.resolve()).replace("\\", "\\\\").replace('"', '\\"')
+        ok = _run(["osascript", "-e", f'tell application "Finder" to delete POSIX file "{esc}"'])
+    else:
+        ok = _run(["gio", "trash", str(path)]) or _run(["trash-put", str(path)])
+    if not ok:
+        raise OSError("Could not move the file to the trash (install send2trash, or gio / trash-cli)")
 
 
 THEMES = {
@@ -1086,7 +1177,8 @@ class App:
         self.side_list = tk.Listbox(side, exportselection=False, activestyle="none")
         self.side_list.pack(fill="both", expand=True)
         self.side_list.bind("<<ListboxSelect>>", self.on_side_select)
-        self.side_list.bind("<Button-3>", self.on_side_menu)
+        for seq in (("<Button-2>", "<Control-Button-1>", "<Button-3>") if IS_MAC else ("<Button-3>",)):
+            self.side_list.bind(seq, self.on_side_menu)  # a Mac's right-click is Button-2 or Ctrl-click
 
         # detail panel (right)
         d = ttk.Frame(main, width=310)
@@ -1157,8 +1249,9 @@ class App:
         self.grid_frame.bind("<Configure>",
                              lambda e: self.canvas.configure(scrollregion=self.canvas.bbox("all")))
         self.canvas.bind("<Configure>", self.on_resize)
-        self.canvas.bind_all("<MouseWheel>",
-                             lambda e: self.canvas.yview_scroll(int(-e.delta / 120), "units"))
+        self.wheel_acc = 0.0
+        for seq in ("<MouseWheel>", "<Button-4>", "<Button-5>"):
+            self.canvas.bind_all(seq, self.on_grid_wheel)
 
         pager = ttk.Frame(self.root)
         pager.pack(fill="x", pady=6)
@@ -1180,7 +1273,10 @@ class App:
         self.size_scale.pack(side="right")
         self.size_scale.bind("<ButtonRelease-1>", self.on_size_release)
         ttk.Label(pager, text="Thumbnail size").pack(side="right", padx=6)
-        self.canvas.bind_all("<Control-MouseWheel>", self.on_zoom_wheel)
+        for seq in ("<Control-MouseWheel>", "<Control-Button-4>", "<Control-Button-5>"):
+            self.canvas.bind_all(seq, self.on_zoom_wheel)
+        if IS_MAC:
+            self.canvas.bind_all("<Command-MouseWheel>", self.on_zoom_wheel)
 
     def on_resize(self, event):
         cols = max(1, event.width // (self.thumb_size + 16))
@@ -1252,9 +1348,22 @@ class App:
         self.size_scale.set(n)  # snap the handle to the nearest step
         self.set_thumb_size(SIZES[n])
 
+    def on_grid_wheel(self, event):
+        if not str(event.widget).startswith(str(self.canvas)):  # only while over the thumbnail grid
+            return
+        n = -wheel_units(event)
+        if self.wheel_acc * n < 0:
+            self.wheel_acc = 0.0  # scrolling the other way: forget the leftover
+        self.wheel_acc += n  # smooth trackpads send many small steps: add them up
+        steps = int(self.wheel_acc)
+        if steps:
+            self.wheel_acc -= steps
+            self.canvas.yview_scroll(steps, "units")
+
     def on_zoom_wheel(self, event):
-        if str(event.widget).startswith(str(self.canvas)):  # only while over the thumbnail grid
-            self.step_size(1 if event.delta > 0 else -1)
+        u = wheel_units(event)
+        if u and str(event.widget).startswith(str(self.canvas)):
+            self.step_size(1 if u > 0 else -1)
 
     def step_size(self, delta):
         n = min(max(SIZES.index(self.thumb_size) + delta, 0), len(SIZES) - 1)
@@ -1388,7 +1497,7 @@ class App:
     def on_click(self, event, iid):
         self.canvas.focus_set()  # so the keyboard shortcuts act on the grid
         ids = [r[0] for r in self.rows]
-        shift, ctrl = event.state & 0x1, event.state & 0x4
+        shift, ctrl = event.state & 0x1, event.state & 0x4 or (IS_MAC and event.state & 0x8)  # Cmd on a Mac
         if shift and self.anchor in ids:
             a, b = sorted((ids.index(self.anchor), ids.index(iid)))
             self.selected = set(ids[a:b + 1])
@@ -1535,17 +1644,11 @@ class App:
 
     def open_file(self):
         if self.sel_path and os.path.exists(self.sel_path):
-            if os.name == "nt":
-                os.startfile(self.sel_path)
-            else:
-                subprocess.run(["xdg-open", self.sel_path])
+            open_path(self.sel_path)
 
     def show_in_folder(self):
         if self.sel_path and os.path.exists(self.sel_path):
-            if os.name == "nt":
-                subprocess.run(["explorer", "/select,", os.path.normpath(self.sel_path)])
-            else:
-                subprocess.run(["xdg-open", str(Path(self.sel_path).parent)])
+            reveal_path(self.sel_path)
 
     # ---------- indexing (background) ----------
     def backup_library(self):
@@ -1841,7 +1944,7 @@ class App:
         win.title("Tag manager")
         win.geometry("560x580")
         win.transient(self.root)
-        win.grab_set()
+        self.make_modal(win)
         top = ttk.Frame(win)
         top.pack(fill="x", padx=12, pady=10)
         ttk.Label(top, text="Filter:").pack(side="left")
@@ -2174,6 +2277,13 @@ class App:
             self.refresh()
 
     # ---------- keyboard shortcuts ----------
+    def make_modal(self, win):
+        """Make a dialog modal. Linux (X11) refuses to grab a window that is not on screen yet, so wait."""
+        try:
+            win.wait_visibility()
+            win.grab_set()
+        except tk.TclError:
+            pass  # a dialog that is not modal still works
     def typing(self):
         """True while a text box, dropdown or list has the keyboard, so letters and arrows stay theirs."""
         w = self.root.focus_get()
@@ -2188,6 +2298,8 @@ class App:
                 fn()
                 return "break"
             self.root.bind(seq, run)
+            if IS_MAC and "<Control-" in seq:
+                self.root.bind(seq.replace("<Control-", "<Command-"), run)  # Cmd works as well as Ctrl
 
         on("<F1>", self.show_shortcuts, True)
         on("<F5>", self.refresh, True)
@@ -2213,6 +2325,8 @@ class App:
         on("<Key-f>", self.toggle_fav)
         on("<Key-c>", self.compare_selected)
         on("<Control-e>", self.export_dialog, True)
+        if IS_MAC:
+            on("<BackSpace>", self.delete_selected)  # the Mac's delete key
 
     def focus_search(self):
         self.search_entry.focus_set()
@@ -2392,7 +2506,7 @@ class App:
         win.title("Restore points")
         win.geometry("900x580")
         win.transient(self.root)
-        win.grab_set()
+        self.make_modal(win)
         ttk.Label(win, wraplength=860, justify="left", text=(
             "A restore point is a snapshot of your library taken just before a risky change. "
             "Restoring returns the library, and every file the app renamed, moved or deleted, to how "
@@ -2493,10 +2607,7 @@ class App:
 
         def open_trash():
             self.restore.trash.mkdir(parents=True, exist_ok=True)
-            if os.name == "nt":
-                os.startfile(self.restore.trash)
-            else:
-                subprocess.run(["xdg-open", str(self.restore.trash)])
+            open_path(self.restore.trash)
 
         free_var = tk.BooleanVar(value=False)
 
@@ -2668,7 +2779,7 @@ class App:
         win.title("Find similar images")
         win.geometry("1060x700")
         win.transient(self.root)
-        win.grab_set()
+        self.make_modal(win)
         st = {"groups": [], "cur": None, "items": [], "photos": [], "job": None}
 
         top = ttk.Frame(win)
@@ -2907,7 +3018,7 @@ class App:
         win.title("Watch folders")
         win.geometry("580x400")
         win.transient(self.root)
-        win.grab_set()
+        self.make_modal(win)
         ttk.Label(win, justify="left", text=(
             "New images in these folders are added to the library automatically.\n"
             "They are checked once at startup, then every minute while the app is open.")
@@ -3012,9 +3123,7 @@ class App:
               "closed": False, "job": None, "hq": None, "resize": None}
 
         def button(text, cmd, **kw):
-            b = tk.Button(bar, text=text, command=lambda: (cmd(), canvas.focus_set()), bg="#2b2b2b",
-                          fg="#dddddd", activebackground="#4a4a4a", activeforeground="#ffffff",
-                          relief="flat", bd=0, padx=8, pady=3, **kw)
+            b = flat_button(bar, text, lambda: (cmd(), canvas.focus_set()), **kw)
             b.pack(side="left", padx=(6, 0), pady=5)
             return b
 
@@ -3087,8 +3196,9 @@ class App:
             later_sharp()
 
         def on_wheel(e):
-            up = e.delta > 0 if e.delta else e.num == 4
-            zoom_by(1.2 if up else 1 / 1.2, e.x, e.y)
+            u = wheel_units(e)
+            if u:
+                zoom_by(1.2 ** max(-3.0, min(3.0, u)), e.x, e.y)
 
         def fit():
             st["fit"] = True
@@ -3332,7 +3442,7 @@ class App:
         win.title("Export images")
         win.geometry("760x820")
         win.transient(self.root)
-        win.grab_set()
+        self.make_modal(win)
         last = {**EXPORT_DEFAULTS, **self.stored_json("export_last", {})}
         user_presets = self.stored_json("export_presets", {})
         scope_var = tk.StringVar(value=scope or ("selected" if self.selected else "current"))
@@ -3602,8 +3712,7 @@ class App:
         btns.pack(fill="x", padx=12, pady=10)
         ttk.Button(btns, text="Preview", command=preview).pack(side="left")
         ttk.Button(btns, text="Open folder", command=lambda: dest_var.get().strip() and os.path.isdir(
-            dest_var.get().strip()) and (os.startfile(dest_var.get().strip()) if os.name == "nt" else
-                                          subprocess.run(["xdg-open", dest_var.get().strip()]))).pack(side="left", padx=6)
+            dest_var.get().strip()) and open_path(dest_var.get().strip())).pack(side="left", padx=6)
         close_btn = ttk.Button(btns, text="Close", command=close)
         close_btn.pack(side="right")
         go_btn = ttk.Button(btns, text="Export", command=run)
@@ -3737,8 +3846,9 @@ class App:
 
         def on_wheel(slot):
             def handler(e):
-                up = e.delta > 0 if e.delta else e.num == 4
-                zoom_by(slot, 1.2 if up else 1 / 1.2, e.x, e.y)
+                u = wheel_units(e)
+                if u:
+                    zoom_by(slot, 1.2 ** max(-3.0, min(3.0, u)), e.x, e.y)
             return handler
 
         def drag_start(slot):
@@ -3903,9 +4013,7 @@ class App:
 
         # ---- build the panes
         def button(parent, text, cmd, **kw):
-            b = tk.Button(parent, text=text, command=cmd, bg="#2b2b2b", fg="#dddddd", activebackground="#4a4a4a",
-                          activeforeground="#ffffff", relief="flat", bd=0, padx=8, pady=3, **kw)
-            return b
+            return flat_button(parent, text, cmd, **kw)
 
         for slot in range(2):
             frame = tk.Frame(body, bg="black")
@@ -4056,7 +4164,7 @@ class App:
         win.title("Delete duplicates")
         win.geometry("760x600")
         win.transient(self.root)
-        win.grab_set()
+        self.make_modal(win)
         mode_var = tk.StringVar(value="first")
         ttk.Label(win, text="Which copy do you want to keep?",
                   font=("", 10, "bold")).pack(anchor="w", padx=12, pady=(10, 2))
@@ -4120,7 +4228,7 @@ class App:
         win.title("Rename images")
         win.geometry("620x560")
         win.transient(self.root)
-        win.grab_set()
+        self.make_modal(win)
         scope_var = tk.StringVar(value="selected" if self.selected else "current")
         pat_var = tk.StringVar(value="{date}_{n:03}")
         start_var = tk.StringVar(value="1")
@@ -4273,7 +4381,7 @@ class App:
         win.title("Sort into folders")
         win.geometry("560x640")
         win.transient(self.root)
-        win.grab_set()
+        self.make_modal(win)
         scope_var = tk.StringVar(value=scope or ("selected" if self.selected else "current"))
         mode_var = tk.StringVar(value=mode or "ym")
         action_var = tk.StringVar(value="copy")
@@ -4396,15 +4504,86 @@ class App:
         text.config(state="disabled")
 
 
+def run_smoke(root, app, result):
+    """`Dewey --smoke`: open the main window and one of every kind of window, then quit. The automatic builds
+    run this on each system to prove the program really starts there. Exit code 0 means it all opened.
+    It works on a throwaway library, never your real one."""
+    import tempfile
+    import traceback
+
+    def pump(seconds=0.3):
+        end = time.time() + seconds
+        while time.time() < end:
+            root.update()
+            time.sleep(0.02)
+
+    def close_windows():
+        for w in list(root.winfo_children()):
+            if isinstance(w, tk.Toplevel):
+                w.destroy()
+        root.update()
+
+    step = "start"
+    try:
+        tmp = Path(tempfile.mkdtemp(prefix="dewey-images-"))
+        for i, size in enumerate(((640, 480), (480, 640), (500, 500)), 1):
+            Image.new("RGB", size, (30 * i, 90, 160)).save(tmp / f"smoke{i}.png")
+        step = "importing images"
+        index_worker([str(tmp)], str(DB_PATH), queue.Queue(), threading.Event())
+        app.reset_page()
+        pump(0.6)
+        ids = [r[0] for r in app.rows]
+        assert len(ids) >= 3, f"expected 3 images in the grid, found {len(ids)}"
+        step = "dark and light theme"
+        app.apply_theme("dark")
+        pump(0.2)
+        app.apply_theme("light")
+        pump(0.2)
+        step = "filter bar"
+        app.toggle_filters()
+        pump(0.2)
+        app.toggle_filters()
+        step = "selecting"
+        app.select_page()
+        pump(0.2)
+        app.clear_selection()
+        for name, opener in (("full-size viewer", lambda: app.open_viewer(ids[0])),
+                             ("compare view", lambda: app.open_compare(ids[:2])),
+                             ("shortcut list", app.show_shortcuts), ("tag manager", app.tag_dialog),
+                             ("export", app.export_dialog), ("restore points", app.restore_dialog),
+                             ("watch folders", app.watch_dialog), ("sort into folders", app.sort_dialog),
+                             ("rename", app.rename_dialog), ("delete duplicates", app.delete_duplicates_dialog),
+                             ("find similar", app.similar_dialog)):
+            step = name
+            opener()
+            pump(0.4)
+            close_windows()
+        print("SMOKE OK", flush=True)
+    except Exception:
+        print(f"SMOKE FAILED while: {step}", flush=True)
+        traceback.print_exc()
+        result[0] = 1
+    root.after(100, root.destroy)
+
+
 if __name__ == "__main__":
     try:
         root = TkinterDnD.Tk() if TkinterDnD else tk.Tk()
     except Exception:  # drag-and-drop library present but not usable
         root = tk.Tk()
     try:  # window, taskbar and dialog icon
-        root.iconbitmap(default=str(resource_path("icon.ico")))
+        if IS_WIN:
+            root.iconbitmap(default=str(resource_path("icon.ico")))
+        else:
+            _icon = ImageTk.PhotoImage(Image.open(resource_path("icon.png")))
+            root.iconphoto(True, _icon)
+            root._icon = _icon  # keep a reference or it vanishes
     except Exception:
         pass
     app = App(root)
     root.protocol("WM_DELETE_WINDOW", app.on_close)
+    result = [0]
+    if "--smoke" in sys.argv:
+        root.after(800, lambda: run_smoke(root, app, result))
     root.mainloop()
+    sys.exit(result[0])

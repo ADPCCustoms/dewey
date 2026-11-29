@@ -1,0 +1,91 @@
+name: Build macOS and Linux
+
+# Runs by itself a few minutes after a release is published (publish.bat does that), and attaches the
+# macOS and Linux downloads to that release. The Windows exe is built on your own PC by publish.bat.
+# To test the builds without a release:  gh workflow run build.yml   then   gh run watch
+on:
+  release:
+    types: [published]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing release tag to attach the builds to (leave empty to just test the build)"
+        required: false
+
+permissions:
+  contents: write
+
+jobs:
+  linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Tk and a virtual display for the self-test
+        run: sudo apt-get update && sudo apt-get install -y python3-tk python3-venv xvfb
+
+      - name: Build
+        run: |
+          python3 -m venv venv
+          . venv/bin/activate
+          pip install -r requirements.txt pyinstaller
+          pyinstaller --noconfirm --onefile --name Dewey --add-data "icon.png:." image_library.py
+
+      - name: Self-test (opens the real window and every dialog on a virtual display)
+        continue-on-error: true
+        run: xvfb-run -a ./dist/Dewey --smoke
+
+      - name: Package
+        run: |
+          tar -C dist -czf Dewey-linux-x86_64.tar.gz Dewey
+          sha256sum Dewey-linux-x86_64.tar.gz > Dewey-linux-x86_64.tar.gz.sha256
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Dewey-linux
+          path: |
+            Dewey-linux-x86_64.tar.gz
+            Dewey-linux-x86_64.tar.gz.sha256
+
+      - name: Attach to the release
+        if: github.event_name == 'release' || github.event.inputs.tag != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "${{ github.event.release.tag_name || github.event.inputs.tag }}" Dewey-linux-x86_64.tar.gz Dewey-linux-x86_64.tar.gz.sha256 --clobber
+
+  macos:
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Build
+        run: |
+          python -m pip install -r requirements.txt pyinstaller
+          pyinstaller --noconfirm --windowed --name Dewey --icon icon.icns --add-data "icon.png:." image_library.py
+          codesign --force --deep --sign - dist/Dewey.app
+
+      - name: Self-test (opens the real window and every dialog)
+        continue-on-error: true
+        run: ./dist/Dewey.app/Contents/MacOS/Dewey --smoke
+
+      - name: Package
+        run: |
+          ditto -c -k --sequesterRsrc --keepParent dist/Dewey.app Dewey-macOS-arm64.zip
+          shasum -a 256 Dewey-macOS-arm64.zip > Dewey-macOS-arm64.zip.sha256
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Dewey-macOS
+          path: |
+            Dewey-macOS-arm64.zip
+            Dewey-macOS-arm64.zip.sha256
+
+      - name: Attach to the release
+        if: github.event_name == 'release' || github.event.inputs.tag != ''
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release upload "${{ github.event.release.tag_name || github.event.inputs.tag }}" Dewey-macOS-arm64.zip Dewey-macOS-arm64.zip.sha256 --clobber

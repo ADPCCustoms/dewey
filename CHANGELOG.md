@@ -1,5 +1,11 @@
 # Changelog
 
+## v1.19
+- macOS and Linux builds, attached to each release automatically by a GitHub workflow
+- Open / reveal / trash use each system's own tools; wheel, Cmd shortcuts, right-click and modal dialogs fixed per system
+- Mac and Linux apps keep their data in the user data folder (portable.txt keeps it beside the program)
+- `--smoke` self-test; icon set on every system; build.sh for local Mac and Linux builds
+
 ## v1.18
 - Export resized or converted copies (JPG, PNG, WebP) with size modes, quality, name patterns, presets and a preview
 - Metadata stripped by default, optional keep; transparency handled for JPG; EXIF rotation applied

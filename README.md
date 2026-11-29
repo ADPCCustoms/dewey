@@ -64,6 +64,18 @@ pip install tkinterdnd2
 
 The app works without it; you just use the **Add folder** button instead.
 
+## Mac and Linux
+
+Each release also carries **Dewey-macOS-arm64.zip** (Apple Silicon Macs) and **Dewey-linux-x86_64.tar.gz**, built automatically by `.github/workflows/build.yml`.
+
+- **Mac:** unzip, then right-click `Dewey.app` and choose **Open** the first time (the app is not signed with an Apple developer certificate). Intel Macs can run from source.
+- **Linux:** `tar xzf Dewey-linux-x86_64.tar.gz` and run `./Dewey`.
+- **From source on either:** `python3 -m venv .venv && . .venv/bin/activate && pip install -r requirements.txt`, then `python image_library.py`. Linux needs Tk (`sudo apt install python3-tk`); the Python from python.org includes it on a Mac.
+- **Where the data lives:** the Mac app uses `~/Library/Application Support/Dewey` and the Linux binary uses `~/.local/share/dewey`. On Windows, or when running from source, it is next to the program. A file called `portable.txt` next to the program keeps everything beside it on any system.
+- **Building yourself:** `build.sh` on a Mac or Linux, `build.bat` on Windows. The macOS icon is `icon.icns`, drawn by `make_icon.py` with the others.
+- **Self-test:** `python image_library.py --smoke` (or `Dewey --smoke`) opens every kind of window on a throwaway library and prints `SMOKE OK`.
+- **Trash:** moving files to the system trash uses `send2trash` (installed automatically on Mac and Linux), falling back to Finder or `gio trash`.
+
 ## Run
 
 ```

@@ -27,6 +27,8 @@ copy /y release-notes.md dist\release-notes.md >nul
 >> dist\release-notes.md echo.
 >> dist\release-notes.md echo Windows may show a SmartScreen warning because the exe is not code-signed. Click More info, then Run anyway.
 >> dist\release-notes.md echo.
+>> dist\release-notes.md echo macOS and Linux downloads (Dewey-macOS-arm64.zip and Dewey-linux-x86_64.tar.gz) are attached automatically a few minutes after this release is published. On a Mac, right-click Dewey.app and choose Open the first time.
+>> dist\release-notes.md echo.
 >> dist\release-notes.md echo SHA256: %HASH%
 
 rem 3. Commit and push the code

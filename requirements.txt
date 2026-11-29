@@ -1,1 +1,2 @@
 pillow
+send2trash; sys_platform != "win32"

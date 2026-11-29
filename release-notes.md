@@ -1,15 +1,17 @@
-## What's new in v1.18
+## What's new in v1.19
 
-**Export resized or converted copies**
-- New Export… button in the side panel (or Ctrl+E, or right-click an album) writes resized and converted copies of your images into a folder you choose. Your originals and your library are never changed
-- Choose the images: the selected ones, everything showing now, or the whole library
-- Formats: keep the original, or convert to JPG, PNG or WebP, with a quality setting (100 gives lossless WebP). Animated GIFs export as a still PNG
-- Sizes: keep the original, a percentage, longest edge, exact width, exact height, or fit inside a box. Proportions are always kept and small images are not enlarged unless you allow it
-- File names use the same patterns as rename ({name}, {date}, {type}, {tag}, {n:03}) plus {w} and {h} for the output size. Names never overwrite an existing file or each other
-- Transparency: see-through images saved as JPG are laid on a background colour you choose. PNG and WebP keep transparency
-- Metadata is stripped by default (no prompt, location or edit history). Tick Keep metadata to keep camera details, and an AI prompt is kept in PNG output. Colour profiles are always kept, and photos taken sideways are rotated the right way up
-- Presets: six built-in ones (such as Web 1600 px JPG, Thumbnails 400 px WebP, Full size PNG no metadata) and your own, saved and deleted from the dialog. Your last settings and folder are remembered
-- Preview shows the planned file names and sizes first. Exporting runs in the background with a progress bar and Cancel, and files are written under a temporary name so a cancelled run leaves nothing half-written
-- Optional tickbox to add the exported copies to the library afterwards
+**Dewey now builds for macOS and Linux as well as Windows**
+- Downloads for the other systems are attached to this release automatically a few minutes after it is published: Dewey-macOS-arm64.zip (Apple Silicon Macs) and Dewey-linux-x86_64.tar.gz. Each comes with a .sha256 checksum
+- On a Mac, right-click Dewey.app and choose Open the first time, because the app is not signed with an Apple developer certificate. On Linux, extract the archive and run ./Dewey (it needs Tk, for example `sudo apt install python3-tk` is only needed when running from source)
+- Intel Macs can run Dewey from source. Drag and drop of folders is still Windows-only for now
+
+**What changed to make that work**
+- Opening a file, showing it in the folder, and moving files to the trash now use each system's own tools (Finder and the Trash on a Mac, xdg-open and gio on Linux)
+- The mouse wheel works on every system, including smooth trackpad scrolling, and Linux wheel buttons
+- On a Mac, Cmd works as well as Ctrl for the shortcuts and for selecting several images, right-click works with Ctrl-click, and the delete key deletes
+- Dialogs on Linux no longer fail to become modal, and the viewer and compare buttons look the same on every system
+- Where your data lives: on Windows (and when running from source) nothing changes. The packaged Mac and Linux apps keep the library in your user data folder (`~/Library/Application Support/Dewey` or `~/.local/share/dewey`). Put a file called portable.txt next to the program to keep everything beside it instead
+- The window icon is set on every system
+- New self-test: run `Dewey --smoke` (or `python image_library.py --smoke`) to open the main window and every kind of window on a throwaway library. It prints SMOKE OK, or says which window failed. The automatic builds run it on each system
 
 Existing libraries work as they are.
