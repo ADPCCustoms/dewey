@@ -1,17 +1,11 @@
-## What's new in v1.19
+## What's new in v1.20
 
-**Dewey now builds for macOS and Linux as well as Windows**
-- Downloads for the other systems are attached to this release automatically a few minutes after it is published: Dewey-macOS-arm64.zip (Apple Silicon Macs) and Dewey-linux-x86_64.tar.gz. Each comes with a .sha256 checksum
-- On a Mac, right-click Dewey.app and choose Open the first time, because the app is not signed with an Apple developer certificate. On Linux, extract the archive and run ./Dewey (it needs Tk, for example `sudo apt install python3-tk` is only needed when running from source)
-- Intel Macs can run Dewey from source. Drag and drop of folders is still Windows-only for now
+**Fixes the Linux build**
+- The Linux download from v1.19 started but could not draw thumbnails: on that build Pillow's Tk hook is missing ("invalid command name PyImagingPhoto"), so the first image grid failed. Dewey now falls back to Tk's own image reader whenever Pillow's hook is unavailable, on any system. Where Pillow's hook works (Windows, macOS) nothing changes
+- The window icon is now read by Tk directly instead of through Pillow
 
-**What changed to make that work**
-- Opening a file, showing it in the folder, and moving files to the trash now use each system's own tools (Finder and the Trash on a Mac, xdg-open and gio on Linux)
-- The mouse wheel works on every system, including smooth trackpad scrolling, and Linux wheel buttons
-- On a Mac, Cmd works as well as Ctrl for the shortcuts and for selecting several images, right-click works with Ctrl-click, and the delete key deletes
-- Dialogs on Linux no longer fail to become modal, and the viewer and compare buttons look the same on every system
-- Where your data lives: on Windows (and when running from source) nothing changes. The packaged Mac and Linux apps keep the library in your user data folder (`~/Library/Application Support/Dewey` or `~/.local/share/dewey`). Put a file called portable.txt next to the program to keep everything beside it instead
-- The window icon is set on every system
-- New self-test: run `Dewey --smoke` (or `python image_library.py --smoke`) to open the main window and every kind of window on a throwaway library. It prints SMOKE OK, or says which window failed. The automatic builds run it on each system
+**Build checks**
+- The automatic builds save the self-test output and show SMOKE OK, or a warning, in the run summary and in `gh run view`
+- The workflow uses newer versions of the GitHub actions it relies on (checkout 6, setup-python 6, upload-artifact 7), which removes the Node.js 20 deprecation warning
 
-Existing libraries work as they are.
+macOS and Linux downloads are attached automatically a few minutes after this release is published. Existing libraries work as they are.

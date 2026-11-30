@@ -1,5 +1,10 @@
 # Changelog
 
+## v1.20
+- Linux: fixed thumbnails failing where Pillow's Tk hook is missing; images fall back to Tk's own reader
+- Window icon loaded by Tk directly
+- Workflow: self-test result shown in the run summary and as a notice or warning; newer action versions
+
 ## v1.19
 - macOS and Linux builds, attached to each release automatically by a GitHub workflow
 - Open / reveal / trash use each system's own tools; wheel, Cmd shortcuts, right-click and modal dialogs fixed per system

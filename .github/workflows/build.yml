@@ -3,6 +3,7 @@ name: Build macOS and Linux
 # Runs by itself a few minutes after a release is published (publish.bat does that), and attaches the
 # macOS and Linux downloads to that release. The Windows exe is built on your own PC by publish.bat.
 # To test the builds without a release:  gh workflow run build.yml   then   gh run watch
+# The self-test result is shown as a notice or warning when you run: gh run view
 on:
   release:
     types: [published]
@@ -19,7 +20,7 @@ jobs:
   linux:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
       - name: Install Tk and a virtual display for the self-test
         run: sudo apt-get update && sudo apt-get install -y python3-tk python3-venv xvfb
@@ -32,20 +33,39 @@ jobs:
           pyinstaller --noconfirm --onefile --name Dewey --add-data "icon.png:." image_library.py
 
       - name: Self-test (opens the real window and every dialog on a virtual display)
+        id: smoke
         continue-on-error: true
-        run: xvfb-run -a ./dist/Dewey --smoke
+        run: |
+          set -o pipefail
+          xvfb-run -a ./dist/Dewey --smoke 2>&1 | tee smoke.log
+
+      - name: Show the self-test result
+        if: always()
+        run: |
+          {
+            echo '### Linux self-test'
+            echo '```'
+            tail -n 40 smoke.log || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          if grep -q "SMOKE OK" smoke.log; then
+            echo "::notice title=Linux self-test::SMOKE OK"
+          else
+            echo "::warning title=Linux self-test failed::open the Self-test step in this run for the error"
+          fi
 
       - name: Package
         run: |
           tar -C dist -czf Dewey-linux-x86_64.tar.gz Dewey
           sha256sum Dewey-linux-x86_64.tar.gz > Dewey-linux-x86_64.tar.gz.sha256
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: Dewey-linux
           path: |
             Dewey-linux-x86_64.tar.gz
             Dewey-linux-x86_64.tar.gz.sha256
+            smoke.log
 
       - name: Attach to the release
         if: github.event_name == 'release' || github.event.inputs.tag != ''
@@ -56,9 +76,9 @@ jobs:
   macos:
     runs-on: macos-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
 
@@ -69,20 +89,39 @@ jobs:
           codesign --force --deep --sign - dist/Dewey.app
 
       - name: Self-test (opens the real window and every dialog)
+        id: smoke
         continue-on-error: true
-        run: ./dist/Dewey.app/Contents/MacOS/Dewey --smoke
+        run: |
+          set -o pipefail
+          ./dist/Dewey.app/Contents/MacOS/Dewey --smoke 2>&1 | tee smoke.log
+
+      - name: Show the self-test result
+        if: always()
+        run: |
+          {
+            echo '### macOS self-test'
+            echo '```'
+            tail -n 40 smoke.log || true
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+          if grep -q "SMOKE OK" smoke.log; then
+            echo "::notice title=macOS self-test::SMOKE OK"
+          else
+            echo "::warning title=macOS self-test failed::open the Self-test step in this run for the error"
+          fi
 
       - name: Package
         run: |
           ditto -c -k --sequesterRsrc --keepParent dist/Dewey.app Dewey-macOS-arm64.zip
           shasum -a 256 Dewey-macOS-arm64.zip > Dewey-macOS-arm64.zip.sha256
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: Dewey-macOS
           path: |
             Dewey-macOS-arm64.zip
             Dewey-macOS-arm64.zip.sha256
+            smoke.log
 
       - name: Attach to the release
         if: github.event_name == 'release' || github.event.inputs.tag != ''

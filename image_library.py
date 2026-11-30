@@ -1,7 +1,7 @@
 """Dewey - organise your images: index, tag, search, sort, find duplicates, restore points.
 Requires: pip install pillow
 """
-import gzip, hashlib, json, math, os, queue, random, re, shutil, sqlite3, subprocess, sys, threading, time
+import base64, gzip, hashlib, io, json, math, os, queue, random, re, shutil, sqlite3, subprocess, sys, threading, time
 import tkinter as tk
 from collections import Counter
 from datetime import datetime
@@ -88,6 +88,30 @@ def reveal_path(path):
         _run(["open", "-R", path])
     else:
         _run(["xdg-open", str(Path(path).parent)])
+
+
+_use_imagetk = [True]
+
+
+def to_photo(img):
+    """A Tk image from a PIL image. Pillow's own ImageTk is used where it works; some Linux builds lack its
+    Tk hook ("invalid command name PyImagingPhoto"), so after the first failure every image goes through
+    Tk's built-in PPM reader instead, which needs nothing from Pillow."""
+    if _use_imagetk[0]:
+        try:
+            return ImageTk.PhotoImage(img)
+        except Exception:
+            _use_imagetk[0] = False
+    if img.mode not in ("RGB", "L"):
+        img = img.convert("RGB")
+    buf = io.BytesIO()
+    img.save(buf, format="PPM")
+    try:
+        return tk.PhotoImage(data=buf.getvalue(), format="PPM")
+    except Exception:  # last resort: PNG as base64 text, which every Tk 8.6 reads
+        png = io.BytesIO()
+        img.save(png, format="PNG", compress_level=1)
+        return tk.PhotoImage(data=base64.b64encode(png.getvalue()).decode("ascii"))
 
 
 def flat_button(parent, text, command, bg="#2b2b2b", fg="#dddddd", hover="#4a4a4a", **kw):
@@ -1331,7 +1355,7 @@ class App:
         if path in self.cache:
             return self.cache[path]
         if self.placeholder is None:
-            self.placeholder = ImageTk.PhotoImage(Image.new("RGB", (self.thumb_size, self.thumb_size), "#cccccc"))
+            self.placeholder = to_photo(Image.new("RGB", (self.thumb_size, self.thumb_size), "#cccccc"))
         return self.placeholder
 
     @property
@@ -1407,7 +1431,7 @@ class App:
                 w = self.widgets.get(iid)
                 if w is None:
                     continue
-                ph = ImageTk.PhotoImage(img)
+                ph = to_photo(img)
                 while len(self.cache) > 600:
                     self.cache.pop(next(iter(self.cache)))
                 self.cache[path] = ph
@@ -1551,7 +1575,7 @@ class App:
         try:
             img = Image.open(path).convert("RGB")
             img.thumbnail((290, 260))
-            self._preview_img = ImageTk.PhotoImage(img)
+            self._preview_img = to_photo(img)
             self.preview.config(image=self._preview_img, text="")
         except Exception:
             self.preview.config(image="", text="(file missing)")
@@ -2855,7 +2879,7 @@ class App:
                     im.thumbnail((230, 230))
                 except Exception:
                     im = Image.new("RGB", (230, 170), "#888888")
-                ph = ImageTk.PhotoImage(im)
+                ph = to_photo(im)
                 st["photos"].append(ph)
                 tk.Label(cell, image=ph).pack()
                 ttk.Label(cell, justify="center", wraplength=230,
@@ -3159,7 +3183,7 @@ class App:
                 st["z"] = fit_zoom(img.width, img.height, cw, ch)
                 st["cx"], st["cy"] = img.width / 2, img.height / 2
             crop, x0, y0, st["cx"], st["cy"] = render_view(img, st["cx"], st["cy"], st["z"], cw, ch, hq)
-            st["photo"] = ImageTk.PhotoImage(crop)
+            st["photo"] = to_photo(crop)
             canvas.create_image(x0, y0, anchor="nw", image=st["photo"])
             update_title()
 
@@ -3801,7 +3825,7 @@ class App:
                 p["z"] = fit_zoom(img.width, img.height, cw, ch, cap=None)
                 p["cx"], p["cy"] = img.width / 2, img.height / 2
             crop, x0, y0, p["cx"], p["cy"] = render_view(img, p["cx"], p["cy"], p["z"], cw, ch, hq)
-            sl["photo"] = ImageTk.PhotoImage(crop)
+            sl["photo"] = to_photo(crop)
             c.create_image(x0, y0, anchor="nw", image=sl["photo"])
             c.create_text(10, 8, anchor="nw", text="AB"[pi], fill="#ffd54a", font=("", 18, "bold"))
 
@@ -4575,7 +4599,7 @@ if __name__ == "__main__":
         if IS_WIN:
             root.iconbitmap(default=str(resource_path("icon.ico")))
         else:
-            _icon = ImageTk.PhotoImage(Image.open(resource_path("icon.png")))
+            _icon = tk.PhotoImage(file=str(resource_path("icon.png")))  # Tk reads PNG itself
             root.iconphoto(True, _icon)
             root._icon = _icon  # keep a reference or it vanishes
     except Exception:
