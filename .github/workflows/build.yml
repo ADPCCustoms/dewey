@@ -3,7 +3,8 @@ name: Build macOS and Linux
 # Runs by itself a few minutes after a release is published (publish.bat does that), and attaches the
 # macOS and Linux downloads to that release. The Windows exe is built on your own PC by publish.bat.
 # To test the builds without a release:  gh workflow run build.yml   then   gh run watch
-# The self-test result is shown as a notice or warning when you run: gh run view
+# The self-test is a gate: if any window fails to open, nothing is packaged or attached to the release.
+# Its result is shown as a notice or warning when you run: gh run view
 on:
   release:
     types: [published]
@@ -19,6 +20,7 @@ permissions:
 jobs:
   linux:
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v6
 
@@ -34,7 +36,7 @@ jobs:
 
       - name: Self-test (opens the real window and every dialog on a virtual display)
         id: smoke
-        continue-on-error: true
+        timeout-minutes: 5
         run: |
           set -o pipefail
           xvfb-run -a ./dist/Dewey --smoke 2>&1 | tee smoke.log
@@ -51,8 +53,16 @@ jobs:
           if grep -q "SMOKE OK" smoke.log; then
             echo "::notice title=Linux self-test::SMOKE OK"
           else
-            echo "::warning title=Linux self-test failed::open the Self-test step in this run for the error"
+            echo "::error title=Linux self-test failed::open the Self-test step in this run for the error"
           fi
+
+      - name: Keep the self-test log
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: smoke-log-linux
+          path: smoke.log
+          if-no-files-found: ignore
 
       - name: Package
         run: |
@@ -65,7 +75,6 @@ jobs:
           path: |
             Dewey-linux-x86_64.tar.gz
             Dewey-linux-x86_64.tar.gz.sha256
-            smoke.log
 
       - name: Attach to the release
         if: github.event_name == 'release' || github.event.inputs.tag != ''
@@ -75,6 +84,7 @@ jobs:
 
   macos:
     runs-on: macos-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v6
 
@@ -90,7 +100,7 @@ jobs:
 
       - name: Self-test (opens the real window and every dialog)
         id: smoke
-        continue-on-error: true
+        timeout-minutes: 5
         run: |
           set -o pipefail
           ./dist/Dewey.app/Contents/MacOS/Dewey --smoke 2>&1 | tee smoke.log
@@ -107,8 +117,16 @@ jobs:
           if grep -q "SMOKE OK" smoke.log; then
             echo "::notice title=macOS self-test::SMOKE OK"
           else
-            echo "::warning title=macOS self-test failed::open the Self-test step in this run for the error"
+            echo "::error title=macOS self-test failed::open the Self-test step in this run for the error"
           fi
+
+      - name: Keep the self-test log
+        if: always()
+        uses: actions/upload-artifact@v7
+        with:
+          name: smoke-log-macos
+          path: smoke.log
+          if-no-files-found: ignore
 
       - name: Package
         run: |
@@ -121,7 +139,6 @@ jobs:
           path: |
             Dewey-macOS-arm64.zip
             Dewey-macOS-arm64.zip.sha256
-            smoke.log
 
       - name: Attach to the release
         if: github.event_name == 'release' || github.event.inputs.tag != ''

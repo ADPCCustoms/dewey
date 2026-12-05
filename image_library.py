@@ -3,7 +3,7 @@ Requires: pip install pillow
 """
 import base64, gzip, hashlib, io, json, math, os, queue, random, re, shutil, sqlite3, subprocess, sys, threading, time
 import tkinter as tk
-from collections import Counter
+from collections import Counter, defaultdict
 from datetime import datetime
 from pathlib import Path
 from tkinter import filedialog, messagebox, simpledialog, ttk
@@ -824,6 +824,274 @@ def to_recycle_bin(path):
         raise OSError("Could not move the file to the trash (install send2trash, or gio / trash-cli)")
 
 
+LIBRARY_FORMAT, LIBRARY_VERSION = "dewey-library", 1
+SETTINGS_EXPORT_KEYS = ("theme", "thumb_size", "slideshow_seconds", "export_presets", "watch_enabled")
+
+
+def _basename(path):
+    return re.split(r"[\\/]", str(path))[-1]
+
+
+def collect_library_data(db, ids=None, only_with_data=True, include_smart=True, include_settings=False):
+    """Everything you have added to the library, keyed by image CONTENT (its hash), not by where the file sits,
+    so it can be loaded on another computer. ids limits it to some images; None means the whole library."""
+    idset = set(ids) if ids is not None else None
+    tags = defaultdict(set)
+    for iid, t in db.execute("SELECT image_id, tag FROM tags"):
+        tags[iid].add(t)
+    names = {r[0]: r[1] for r in db.execute("SELECT id, name FROM albums")}
+    in_albums = defaultdict(set)
+    for aid, iid in db.execute("SELECT album_id, image_id FROM album_images"):
+        if aid in names:
+            in_albums[iid].add(names[aid])
+    entries = {}
+    for iid, path, h, kind, fav, rating, size in db.execute(
+            "SELECT id, path, hash, kind, fav, rating, filesize FROM images"):
+        if not h or (idset is not None and iid not in idset):
+            continue
+        e = entries.setdefault(h, {"name": _basename(path), "size": size or 0, "kind": kind or "other",
+                                   "tags": set(), "fav": 0, "rating": 0, "albums": set()})
+        e["tags"] |= tags[iid]
+        e["fav"] = max(e["fav"], fav or 0)
+        e["rating"] = max(e["rating"], rating or 0)
+        e["albums"] |= in_albums[iid]
+        if e["kind"] == "other" and kind:
+            e["kind"] = kind
+    images, used_albums = [], set()
+    for h, e in sorted(entries.items(), key=lambda kv: (kv[1]["name"].lower(), kv[0])):
+        if only_with_data and not (e["tags"] or e["fav"] or e["rating"] or e["albums"]):
+            continue
+        item = {"hash": h, "name": e["name"], "kind": e["kind"]}
+        if e["size"]:
+            item["size"] = e["size"]
+        if e["tags"]:
+            item["tags"] = sorted(e["tags"])
+        if e["fav"]:
+            item["fav"] = 1
+        if e["rating"]:
+            item["rating"] = e["rating"]
+        if e["albums"]:
+            item["albums"] = sorted(e["albums"])
+            used_albums |= e["albums"]
+        images.append(item)
+    albums = [{"name": n, "pos": pos} for n, pos in db.execute("SELECT name, pos FROM albums ORDER BY pos, name")
+              if idset is None or n in used_albums]
+    smart = []
+    if include_smart:
+        for name, pos, spec in db.execute("SELECT name, pos, spec FROM smart ORDER BY pos, name"):
+            d = json.loads(spec)
+            side = d.get("side") or ["all", None]
+            if side[0] == "album":  # local album ids mean nothing elsewhere: carry the name
+                d["side"] = ["album_name", names.get(side[1])]
+            smart.append({"name": name, "pos": pos, "spec": d})
+    settings = {}
+    if include_settings:
+        settings = {k: v for k, v in db.execute("SELECT key, value FROM settings") if k in SETTINGS_EXPORT_KEYS}
+    return {"format": LIBRARY_FORMAT, "version": LIBRARY_VERSION,
+            "exported": datetime.now().isoformat(timespec="seconds"),
+            "images": images, "albums": albums, "smart": smart, "settings": settings}
+
+
+def parse_library_data(text):
+    """Read and check a library data file. Returns (clean data, None) or (None, message)."""
+    try:
+        d = json.loads(text)
+    except ValueError:
+        return None, "That file is not valid JSON, so it is not a Dewey library file."
+    if not isinstance(d, dict) or d.get("format") != LIBRARY_FORMAT:
+        return None, "That file is not a Dewey library data file."
+    if not isinstance(d.get("version"), int) or d["version"] > LIBRARY_VERSION:
+        return None, "That file was made by a newer version of Dewey. Update Dewey, then try again."
+    images = []
+    for e in d.get("images") or []:
+        if not isinstance(e, dict) or not isinstance(e.get("hash"), str) or not e["hash"]:
+            continue
+        try:
+            rating = min(max(int(e.get("rating", 0)), 0), 5)
+        except (TypeError, ValueError):
+            rating = 0
+        kind = e.get("kind") if e.get("kind") in ("photo", "ai", "other") else None
+        images.append({"hash": e["hash"], "name": str(e.get("name", "")), "kind": kind,
+                       "tags": sorted({str(t).strip().lower() for t in e.get("tags", []) if str(t).strip()}),
+                       "fav": 1 if e.get("fav") else 0, "rating": rating,
+                       "albums": sorted({str(a).strip() for a in e.get("albums", []) if str(a).strip()})})
+    albums = [{"name": str(a.get("name", "")).strip(), "pos": a.get("pos")} for a in d.get("albums") or []
+              if isinstance(a, dict) and str(a.get("name", "")).strip()]
+    smart = [{"name": str(a.get("name", "")).strip(), "pos": a.get("pos"), "spec": a.get("spec")}
+             for a in d.get("smart") or [] if isinstance(a, dict) and str(a.get("name", "")).strip()
+             and isinstance(a.get("spec"), dict)]
+    settings = {k: str(v) for k, v in (d.get("settings") or {}).items() if k in SETTINGS_EXPORT_KEYS}
+    return {"exported": d.get("exported", ""), "images": images, "albums": albums, "smart": smart,
+            "settings": settings}, None
+
+
+def apply_import(db, data, mode="merge", apply_types=False, apply_smart=True, apply_settings=False, dry_run=False):
+    """Put library data from a file onto the images here, matched by content. Merge adds to what you have
+    (tags are combined, the higher rating and any favourite win). Replace makes each matched image exactly as
+    in the file. Nothing changes for images that are not in the file. A dry run reports the same numbers
+    and then undoes itself. Returns a dict of counts and the unmatched images."""
+    st = {"in_file": len(data["images"]), "matched_hashes": 0, "matched_images": 0, "unmatched": [],
+          "tags_added": 0, "tags_removed": 0, "ratings_changed": 0, "favs_changed": 0, "kinds_changed": 0,
+          "album_links_added": 0, "albums_created": 0, "smart_added": 0, "smart_replaced": 0,
+          "smart_skipped": [], "settings_applied": 0}
+    db.commit()
+    db.execute("SAVEPOINT dewey_import")
+    try:
+        by_hash = defaultdict(list)
+        for iid, h in db.execute("SELECT id, hash FROM images"):
+            by_hash[h].append(iid)
+        album_ids = {r[1].lower(): r[0] for r in db.execute("SELECT id, name FROM albums")}
+
+        def album_id(name):
+            key = name.lower()
+            if key not in album_ids:
+                pos = db.execute("SELECT COALESCE(MAX(pos), 0) + 1 FROM albums").fetchone()[0]
+                album_ids[key] = db.execute("INSERT INTO albums(name, pos) VALUES(?,?)", (name, pos)).lastrowid
+                st["albums_created"] += 1
+            return album_ids[key]
+
+        for a in data["albums"]:
+            album_id(a["name"])
+        for e in data["images"]:
+            ids = by_hash.get(e["hash"])
+            if not ids:
+                st["unmatched"].append((e["name"] or "(unnamed)", e["hash"][:8]))
+                continue
+            st["matched_hashes"] += 1
+            st["matched_images"] += len(ids)
+            for iid in ids:
+                cur_fav, cur_rating, cur_kind = db.execute("SELECT fav, rating, kind FROM images WHERE id=?", (iid,)).fetchone()
+                cur_fav, cur_rating = cur_fav or 0, cur_rating or 0
+                if mode == "replace":
+                    st["tags_removed"] += db.execute("DELETE FROM tags WHERE image_id=?", (iid,)).rowcount
+                    db.execute("DELETE FROM album_images WHERE image_id=?", (iid,))
+                for t in e["tags"]:
+                    st["tags_added"] += db.execute("INSERT OR IGNORE INTO tags VALUES(?,?)", (iid, t)).rowcount
+                new_rating = e["rating"] if mode == "replace" else max(cur_rating, e["rating"])
+                new_fav = e["fav"] if mode == "replace" else max(cur_fav, e["fav"])
+                if new_rating != cur_rating:
+                    db.execute("UPDATE images SET rating=? WHERE id=?", (new_rating, iid))
+                    st["ratings_changed"] += 1
+                if new_fav != cur_fav:
+                    db.execute("UPDATE images SET fav=? WHERE id=?", (new_fav, iid))
+                    st["favs_changed"] += 1
+                if apply_types and e["kind"] and e["kind"] != cur_kind:
+                    db.execute("UPDATE images SET kind=? WHERE id=?", (e["kind"], iid))
+                    st["kinds_changed"] += 1
+                for name in e["albums"]:
+                    st["album_links_added"] += db.execute("INSERT OR IGNORE INTO album_images VALUES(?,?)",
+                                                          (album_id(name), iid)).rowcount
+        if apply_smart:
+            for sm in data["smart"]:
+                spec = dict(sm["spec"])
+                side = list(spec.get("side") or ["all", None])
+                if side[0] == "album_name":
+                    aid = album_ids.get(str(side[1] or "").lower())
+                    if aid is None:
+                        st["smart_skipped"].append((sm["name"], "its album is not in this library"))
+                        continue
+                    spec["side"] = ["album", aid]
+                row = db.execute("SELECT id FROM smart WHERE name=?", (sm["name"],)).fetchone()
+                if row and mode == "replace":
+                    db.execute("UPDATE smart SET spec=? WHERE id=?", (json.dumps(spec), row[0]))
+                    st["smart_replaced"] += 1
+                elif row:
+                    st["smart_skipped"].append((sm["name"], "you already have one with that name"))
+                else:
+                    pos = db.execute("SELECT COALESCE(MAX(pos), 0) + 1 FROM smart").fetchone()[0]
+                    db.execute("INSERT INTO smart(name, pos, spec) VALUES(?,?,?)", (sm["name"], pos, json.dumps(spec)))
+                    st["smart_added"] += 1
+        if apply_settings:
+            for k, v in data["settings"].items():
+                db.execute("INSERT OR REPLACE INTO settings VALUES(?,?)", (k, v))
+                st["settings_applied"] += 1
+        if dry_run:
+            db.execute("ROLLBACK TO dewey_import")
+        db.execute("RELEASE dewey_import")
+    except Exception:
+        db.execute("ROLLBACK TO dewey_import")
+        db.execute("RELEASE dewey_import")
+        raise
+    if not dry_run:
+        db.commit()
+    return st
+
+
+def _is_win_path(p):
+    return bool(re.match(r"^[A-Za-z]:([\\/]|$)", p)) or p.startswith("\\\\")
+
+
+def relocate_path(path, old, new):
+    """The path after moving the folder `old` to `new`, or None when path is not inside `old`. Works across
+    systems: a Windows path such as C:/Users/me/Pictures can become /home/me/Pictures (the separators are
+    converted)."""
+    old, new = old.strip().rstrip("/\\"), new.strip().rstrip("/\\")
+    if not old or not new:
+        return None
+    norm = (lambda t: t.replace("\\", "/").lower()) if _is_win_path(old) else (lambda t: t.replace("\\", "/"))
+    np_, no = norm(path), norm(old)
+    if np_ == no:
+        rest = ""
+    elif np_.startswith(no + "/") and len(np_) == len(path):
+        rest = path[len(old):]
+    else:
+        return None
+    sep = "\\" if _is_win_path(new) else "/"
+    return new + rest.replace("\\", sep).replace("/", sep)
+
+
+def plan_relocate(db, old, new, check_limit=5000):
+    """Preview of a folder change: how many images would move, how many would clash with images already at the
+    new place, and (for the first check_limit) how many files really exist there."""
+    taken = {r[0] for r in db.execute("SELECT path FROM images")}
+    moves, clashes = [], 0
+    for iid, path in db.execute("SELECT id, path FROM images"):
+        target = relocate_path(path, old, new)
+        if target is None:
+            continue
+        if target == path:
+            continue
+        if target in taken:
+            clashes += 1
+        else:
+            moves.append((iid, target))
+            taken.add(target)
+    checked = moves[:check_limit]
+    return {"moves": moves, "clashes": clashes, "checked": len(checked),
+            "exist": sum(1 for _, t in checked if os.path.exists(t))}
+
+
+def apply_relocate(db, old, new, include_watch=True):
+    plan = plan_relocate(db, old, new, check_limit=0)
+    db.executemany("UPDATE images SET path=? WHERE id=?", [(t, i) for i, t in plan["moves"]])
+    watch = 0
+    if include_watch:
+        for (folder,) in db.execute("SELECT folder FROM watch").fetchall():
+            target = relocate_path(folder, old, new)
+            if target and target != folder:
+                db.execute("INSERT OR IGNORE INTO watch VALUES(?)", (target,))
+                db.execute("DELETE FROM watch WHERE folder=?", (folder,))
+                watch += 1
+    db.commit()
+    return len(plan["moves"]), plan["clashes"], watch
+
+
+def common_folder(paths):
+    """The deepest folder that holds every path (works for either kind of separator)."""
+    parts = [re.split(r"[\\/]", p)[:-1] for p in paths]
+    if not parts:
+        return ""
+    keep = []
+    for group in zip(*parts):
+        if len({g.lower() for g in group}) != 1:
+            break
+        keep.append(group[0])
+    if not keep:
+        return ""
+    sep = "\\" if _is_win_path(paths[0]) else "/"
+    return sep.join(keep) if keep[0] != "" else "/" + sep.join(keep[1:])
+
+
 THEMES = {
     "light": dict(bg="#f0f0f0", fg="#000000", field="#ffffff", sel="#3b82f6", selfg="#ffffff",
                   btn="#e1e1e1", btn_active="#d0d0d0", border="#adadad", dim="#6d6d6d"),
@@ -1248,6 +1516,9 @@ class App:
         crow.pack(fill="x", pady=(0, 4))
         ttk.Button(crow, text="Compare 2 selected", command=self.compare_selected).pack(side="left")
         ttk.Button(crow, text="Export…", command=self.export_dialog).pack(side="left", padx=4)
+        lrow = ttk.Frame(d)
+        lrow.pack(fill="x", pady=(0, 4))
+        ttk.Button(lrow, text="Library data…", command=self.library_data_dialog).pack(side="left")
         row = ttk.Frame(d)
         row.pack(fill="x")
         ttk.Button(row, text="View", command=lambda: self.open_viewer(self.primary)).pack(side="left")
@@ -3428,6 +3699,288 @@ class App:
 
         win.after(80, start)
 
+    # ---------- library data: export / import / relocate ----------
+    def library_data_dialog(self):
+        win = tk.Toplevel(self.root)
+        win.title("Library data")
+        win.geometry("560x400")
+        win.transient(self.root)
+        self.make_modal(win)
+        ttk.Label(win, wraplength=520, justify="left", text=(
+            "Your tags, ratings, favourites, albums and smart albums can be saved to one file and loaded "
+            "on another computer (or after a reinstall). Images are matched by their content, not by where "
+            "the files are, so it works across Windows, Mac and Linux. The images themselves are not "
+            "included.")).pack(anchor="w", padx=14, pady=(14, 8))
+
+        def row(title, text, command):
+            f = ttk.Frame(win)
+            f.pack(fill="x", padx=14, pady=6)
+            ttk.Button(f, text=title, width=22, command=lambda: (win.destroy(), command())).pack(side="left")
+            ttk.Label(f, text=text, wraplength=320, justify="left").pack(side="left", padx=10)
+
+        row("Export library data…", "Save tags, ratings, favourites and albums to a file.", self.export_library_dialog)
+        row("Import library data…", "Load such a file onto the images in this library, with a preview first "
+            "and a restore point so it can be undone.", self.import_library_dialog)
+        row("Relocate folders…", "Your images moved to another drive or folder? Change the folder in the "
+            "library in one step.", self.relocate_dialog)
+        ttk.Button(win, text="Close", command=win.destroy).pack(side="right", padx=14, pady=14)
+
+    def library_scope_ids(self, scope):
+        if scope == "all":
+            return None
+        if scope == "selected":
+            return list(self.selected)
+        w, p = self.where()
+        return [r[0] for r in self.db.execute("SELECT id FROM images" + w, p)]
+
+    def export_library_dialog(self):
+        win = tk.Toplevel(self.root)
+        win.title("Export library data")
+        win.geometry("560x420")
+        win.transient(self.root)
+        self.make_modal(win)
+        scope_var = tk.StringVar(value="all")
+        smart_var, settings_var = tk.BooleanVar(value=True), tk.BooleanVar(value=False)
+        ttk.Label(win, text="What to export", font=("", 10, "bold")).pack(anchor="w", padx=14, pady=(14, 2))
+        for value, text in (("all", "The whole library (images that have tags, ratings, favourites or albums)"),
+                            ("current", "Only the images showing now (all of them, whatever they have)"),
+                            ("selected", "Only the selected images")):
+            ttk.Radiobutton(win, text=text, variable=scope_var, value=value).pack(anchor="w", padx=28)
+        ttk.Checkbutton(win, variable=smart_var, text="Include smart albums").pack(anchor="w", padx=14, pady=(10, 0))
+        ttk.Checkbutton(win, variable=settings_var,
+                        text="Include settings (dark mode, thumbnail size, slideshow delay, export presets)"
+                        ).pack(anchor="w", padx=14)
+        ttk.Label(win, foreground="#777777", wraplength=520, justify="left", text=(
+            "Folders are not included, because they differ between computers. Use Relocate folders after "
+            "importing if your images live somewhere else.")).pack(anchor="w", padx=14, pady=8)
+        status = ttk.Label(win, text="", wraplength=520, justify="left")
+        status.pack(anchor="w", padx=14, pady=4)
+
+        def run():
+            ids = self.library_scope_ids(scope_var.get())
+            if ids is not None and not ids:
+                status.config(text="No images in that choice. Select some images first.")
+                return
+            path = filedialog.asksaveasfilename(
+                parent=win, title="Save library data", defaultextension=".json", initialfile="dewey-library.json",
+                filetypes=[("Dewey library data", "*.json"), ("All files", "*.*")])
+            if not path:
+                return
+            data = collect_library_data(self.db, ids, only_with_data=scope_var.get() == "all",
+                                        include_smart=smart_var.get(), include_settings=settings_var.get())
+            Path(path).write_text(json.dumps(data, ensure_ascii=False, indent=1), encoding="utf-8")
+            status.config(text=f"Saved {len(data['images'])} images, {len(data['albums'])} albums and "
+                               f"{len(data['smart'])} smart albums to\n{path}")
+
+        btns = ttk.Frame(win)
+        btns.pack(side="bottom", fill="x", padx=14, pady=14)
+        ttk.Button(btns, text="Export…", command=run).pack(side="left")
+        ttk.Button(btns, text="Close", command=win.destroy).pack(side="right")
+
+    def import_library_dialog(self):
+        win = tk.Toplevel(self.root)
+        win.title("Import library data")
+        win.geometry("680x680")
+        win.transient(self.root)
+        self.make_modal(win)
+        file_var, mode_var = tk.StringVar(), tk.StringVar(value="merge")
+        types_var, smart_var, settings_var = tk.BooleanVar(value=False), tk.BooleanVar(value=True), tk.BooleanVar(value=False)
+        st = {"data": None, "report": ""}
+        ttk.Label(win, text="File", font=("", 10, "bold")).pack(anchor="w", padx=14, pady=(14, 2))
+        fr = ttk.Frame(win)
+        fr.pack(fill="x", padx=14)
+        ttk.Entry(fr, textvariable=file_var).pack(side="left", fill="x", expand=True)
+        ttk.Button(fr, text="Browse…", command=lambda: (file_var.set(filedialog.askopenfilename(
+            parent=win, title="Library data file", filetypes=[("Dewey library data", "*.json"), ("All files", "*.*")])
+            or file_var.get()), load())).pack(side="left", padx=6)
+        ttk.Label(win, text="How to combine", font=("", 10, "bold")).pack(anchor="w", padx=14, pady=(10, 2))
+        for value, text in (("merge", "Merge: add to what I already have (tags combined, higher rating wins, any favourite stays)"),
+                            ("replace", "Replace: make the matched images exactly as in the file (their other tags and albums are removed)")):
+            ttk.Radiobutton(win, text=text, variable=mode_var, value=value, command=lambda: preview()).pack(anchor="w", padx=28)
+        ttk.Checkbutton(win, variable=types_var, command=lambda: preview(),
+                        text="Also apply image types (photo / ai / other)").pack(anchor="w", padx=14, pady=(8, 0))
+        ttk.Checkbutton(win, variable=smart_var, command=lambda: preview(), text="Add smart albums").pack(anchor="w", padx=14)
+        ttk.Checkbutton(win, variable=settings_var, command=lambda: preview(),
+                        text="Apply settings from the file").pack(anchor="w", padx=14)
+        ttk.Label(win, text="Preview", font=("", 10, "bold")).pack(anchor="w", padx=14, pady=(10, 2))
+        box = tk.Text(win, height=16, wrap="word", state="disabled")
+        box.pack(fill="both", expand=True, padx=14)
+        status = ttk.Label(win, text="")
+        status.pack(anchor="w", padx=14, pady=4)
+
+        def show(text):
+            box.config(state="normal")
+            box.delete("1.0", "end")
+            box.insert("1.0", text)
+            box.config(state="disabled")
+
+        def describe(r, dry):
+            lines = [f"The file holds {r['in_file']} images; {r['matched_hashes']} of them are in this library "
+                     f"({r['matched_images']} image(s) here, counting copies) and {len(r['unmatched'])} are not.", ""]
+            lines += [f"{'Would add' if dry else 'Added'} {r['tags_added']} tag(s)"
+                      + (f" and remove {r['tags_removed']}" if r["tags_removed"] else ""),
+                      f"{r['ratings_changed']} rating(s) and {r['favs_changed']} favourite(s) changed",
+                      f"{r['album_links_added']} album membership(s), {r['albums_created']} new album(s)",
+                      f"{r['smart_added']} smart album(s) added" + (f", {r['smart_replaced']} replaced" if r["smart_replaced"] else "")]
+            if r["kinds_changed"]:
+                lines.append(f"{r['kinds_changed']} image type(s) changed")
+            if r["settings_applied"]:
+                lines.append(f"{r['settings_applied']} setting(s) applied")
+            for name, why in r["smart_skipped"][:10]:
+                lines.append(f"Smart album '{name}' skipped: {why}")
+            if r["unmatched"]:
+                lines += ["", "Not found in this library (add the folder they live in, then import again):"]
+                lines += [f"  {n}  ({h})" for n, h in r["unmatched"][:25]]
+                if len(r["unmatched"]) > 25:
+                    lines.append(f"  ... and {len(r['unmatched']) - 25} more (Save report… has them all)")
+            return "\n".join(lines)
+
+        def load():
+            path = file_var.get().strip()
+            if not path:
+                return
+            try:
+                text = Path(path).read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError) as e:
+                st["data"] = None
+                show(f"Cannot read that file: {e}")
+                return
+            data, err = parse_library_data(text)
+            if err:
+                st["data"] = None
+                show(err)
+                return
+            st["data"] = data
+            has_settings = bool(data["settings"])
+            status.config(text=f"File made {data['exported'] or 'at an unknown time'}"
+                               + ("" if has_settings else " (it has no settings)"))
+            preview()
+
+        def options():
+            return dict(mode=mode_var.get(), apply_types=types_var.get(), apply_smart=smart_var.get(),
+                        apply_settings=settings_var.get())
+
+        def preview():
+            if not st["data"]:
+                return
+            r = apply_import(self.db, st["data"], dry_run=True, **options())
+            st["report"] = describe(r, True)
+            if r["unmatched"]:
+                st["report"] += "\n\nAll unmatched:\n" + "\n".join(f"  {n}  ({h})" for n, h in r["unmatched"])
+            show(describe(r, True))
+
+        def save_report():
+            if not st["report"]:
+                return
+            path = filedialog.asksaveasfilename(parent=win, defaultextension=".txt", initialfile="import-report.txt")
+            if path:
+                Path(path).write_text(st["report"], encoding="utf-8")
+
+        def run():
+            if not st["data"]:
+                messagebox.showinfo("Import", "Choose a library data file first.", parent=win)
+                return
+            if not messagebox.askyesno("Import", "Apply this to your library?\n\nA restore point is made first, so "
+                                       "you can undo it from Restore points.", parent=win):
+                return
+            rp = self.begin_point("Import library data")
+            try:
+                r = apply_import(self.db, st["data"], **options())
+            except Exception as e:
+                messagebox.showerror("Import failed", f"Nothing was changed.\n\n{e}", parent=win)
+                self.end_point(rp, False)
+                return
+            self.end_point(rp, True)
+            show(describe(r, False))
+            self.status.config(text=f"Imported library data: {r['matched_hashes']} images matched")
+            self.refresh_sidebar()
+            self.refresh()
+
+        btns = ttk.Frame(win)
+        btns.pack(fill="x", padx=14, pady=10)
+        ttk.Button(btns, text="Import", command=run).pack(side="left")
+        ttk.Button(btns, text="Save report…", command=save_report).pack(side="left", padx=6)
+        ttk.Button(btns, text="Close", command=win.destroy).pack(side="right")
+        show("Choose a library data file to see what importing it would do.")
+
+    def relocate_dialog(self):
+        win = tk.Toplevel(self.root)
+        win.title("Relocate folders")
+        win.geometry("700x520")
+        win.transient(self.root)
+        self.make_modal(win)
+        old_var, new_var, watch_var = tk.StringVar(), tk.StringVar(), tk.BooleanVar(value=True)
+        ttk.Label(win, wraplength=660, justify="left", text=(
+            "Moved your images to another drive or folder, or to another computer? Enter the folder as the "
+            "library knows it now and where it is now. Every image under the old folder is pointed at the new one. "
+            "Files are not moved. A restore point is made first.")).pack(anchor="w", padx=14, pady=(14, 6))
+        for label, var, browse in (("Old folder (as the library has it):", old_var, False), ("New folder:", new_var, True)):
+            ttk.Label(win, text=label).pack(anchor="w", padx=14, pady=(6, 0))
+            f = ttk.Frame(win)
+            f.pack(fill="x", padx=14)
+            ttk.Entry(f, textvariable=var).pack(side="left", fill="x", expand=True)
+            if browse:
+                ttk.Button(f, text="Browse…", command=lambda: new_var.set(
+                    filedialog.askdirectory(parent=win, title="New folder") or new_var.get())).pack(side="left", padx=6)
+            else:
+                ttk.Button(f, text="Detect", command=lambda: old_var.set(common_folder(
+                    [r[0] for r in self.db.execute("SELECT path FROM images")]))).pack(side="left", padx=6)
+        ttk.Checkbutton(win, variable=watch_var, text="Also update watched folders").pack(anchor="w", padx=14, pady=8)
+        box = tk.Text(win, height=10, wrap="word", state="disabled")
+        box.pack(fill="both", expand=True, padx=14)
+
+        def show(text):
+            box.config(state="normal")
+            box.delete("1.0", "end")
+            box.insert("1.0", text)
+            box.config(state="disabled")
+
+        def preview():
+            old, new = old_var.get().strip(), new_var.get().strip()
+            if not old or not new:
+                show("Enter both folders.")
+                return None
+            pl = plan_relocate(self.db, old, new)
+            if not pl["moves"] and not pl["clashes"]:
+                show("No image in the library is under that old folder. Check the spelling, or press Detect.")
+                return pl
+            lines = [f"{len(pl['moves'])} image(s) would move to the new folder."]
+            if pl["clashes"]:
+                lines.append(f"{pl['clashes']} would clash with images already at the new place and are left alone.")
+            lines.append(f"Of the first {pl['checked']} checked, {pl['exist']} exist at the new place"
+                         + (" (good)." if pl["checked"] and pl["exist"] == pl["checked"] else
+                            ". If few exist there, the new folder may be wrong."))
+            if pl["moves"]:
+                i, t = pl["moves"][0]
+                lines += ["", "Example:", "  " + self.db.execute("SELECT path FROM images WHERE id=?", (i,)).fetchone()[0],
+                          "  becomes", "  " + t]
+            show("\n".join(lines))
+            return pl
+
+        def run():
+            pl = preview()
+            if not pl or not pl["moves"]:
+                return
+            if not messagebox.askyesno("Relocate", f"Point {len(pl['moves'])} images at the new folder?\n\n"
+                                       "You can undo this from Restore points.", parent=win):
+                return
+            rp = self.begin_point(f"Relocate {len(pl['moves'])} images")
+            moved, clashes, watch = apply_relocate(self.db, old_var.get().strip(), new_var.get().strip(), watch_var.get())
+            self.end_point(rp, True)
+            self.cache.clear()
+            self.refresh()
+            show(f"Done. {moved} image(s) now point at the new folder"
+                 + (f", {watch} watched folder(s) updated" if watch else "")
+                 + (f", {clashes} left alone" if clashes else "") + ".")
+            self.status.config(text=f"Relocated {moved} images")
+
+        btns = ttk.Frame(win)
+        btns.pack(fill="x", padx=14, pady=10)
+        ttk.Button(btns, text="Preview", command=preview).pack(side="left")
+        ttk.Button(btns, text="Relocate", command=run).pack(side="left", padx=6)
+        ttk.Button(btns, text="Close", command=win.destroy).pack(side="right")
+        show("Enter the old and new folders, then Preview.")
+
     # ---------- export resized or converted copies ----------
     def export_album_copies(self, aid):
         self.show_album(aid)
@@ -4577,7 +5130,11 @@ def run_smoke(root, app, result):
                              ("export", app.export_dialog), ("restore points", app.restore_dialog),
                              ("watch folders", app.watch_dialog), ("sort into folders", app.sort_dialog),
                              ("rename", app.rename_dialog), ("delete duplicates", app.delete_duplicates_dialog),
-                             ("find similar", app.similar_dialog)):
+                             ("find similar", app.similar_dialog),
+                             ("library data", app.library_data_dialog),
+                             ("export library data", app.export_library_dialog),
+                             ("import library data", app.import_library_dialog),
+                             ("relocate folders", app.relocate_dialog)):
             step = name
             opener()
             pump(0.4)

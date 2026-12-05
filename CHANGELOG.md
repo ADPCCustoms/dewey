@@ -1,5 +1,15 @@
 # Changelog
 
+## v1.22
+- Library data: export and import tags, ratings, favourites, albums, smart albums and settings, matched by image content
+- Import preview, merge or replace, unmatched report, restore point, all-or-nothing
+- Relocate folders: repoint images (and watched folders) to a new location, across Windows, Mac and Linux
+- Self-test opens the new windows; builds gated on the self-test
+
+## v1.21
+- Automatic builds: the self-test is now a gate (a failing build is never attached to a release)
+- Self-test log kept for every run; time limits on jobs and the self-test
+
 ## v1.20
 - Linux: fixed thumbnails failing where Pillow's Tk hook is missing; images fall back to Tk's own reader
 - Window icon loaded by Tk directly

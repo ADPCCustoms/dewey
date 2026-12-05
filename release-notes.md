@@ -1,11 +1,16 @@
-## What's new in v1.20
+## What's new in v1.22
 
-**Fixes the Linux build**
-- The Linux download from v1.19 started but could not draw thumbnails: on that build Pillow's Tk hook is missing ("invalid command name PyImagingPhoto"), so the first image grid failed. Dewey now falls back to Tk's own image reader whenever Pillow's hook is unavailable, on any system. Where Pillow's hook works (Windows, macOS) nothing changes
-- The window icon is now read by Tk directly instead of through Pillow
+**Library data: take your work with you** (new Library data… button in the side panel)
+- Export library data saves your tags, ratings, favourites, albums (with their order), smart albums and, if you tick it, your settings to one file. It can cover the whole library, what is showing, or just the selected images. The images themselves are not included
+- Import library data loads such a file onto the images in this library. Images are matched by their content, not by where the files are, so it works across Windows, Mac and Linux and survives renamed or moved folders. Exact copies of the same image all receive the data
+- Choose Merge (tags combined, the higher rating wins, any favourite stays) or Replace (matched images become exactly as in the file). Nothing changes for images that are not in the file
+- A preview shows what would happen before anything does. Images in the file that are not in this library are listed, and Save report… writes the full list. A restore point is made first, and a failed import leaves nothing half-done
+- Smart albums that point at an album or tag are carried by name, so they work on the other computer
 
-**Build checks**
-- The automatic builds save the self-test output and show SMOKE OK, or a warning, in the run summary and in `gh run view`
-- The workflow uses newer versions of the GitHub actions it relies on (checkout 6, setup-python 6, upload-artifact 7), which removes the Node.js 20 deprecation warning
+**Relocate folders**
+- Moved your pictures to another drive or computer? Enter the old folder and the new one and every image under it is pointed at the new place, with a preview that checks the files really exist there. Detect finds the common folder for you. It converts between Windows and Mac/Linux paths, updates watched folders, leaves alone anything that would clash with an image already at the new place, and makes a restore point
 
-macOS and Linux downloads are attached automatically a few minutes after this release is published. Existing libraries work as they are.
+**Builds**
+- The automatic builds now act as a gate: if the self-test fails on a system, nothing for that system is attached to the release. The self-test also opens the three new windows
+
+Existing libraries work as they are. macOS and Linux downloads are attached automatically a few minutes after this release is published.
